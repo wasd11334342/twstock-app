@@ -59,7 +59,7 @@ export function getTaiwanMarketSession(now = new Date()) {
   return { phase: 'CLOSED', label: '已收盤', isOpen: false, taipeiTime: timeStr };
 }
 
-export function parseMisQuote(raw, prevQuote = null) {
+export function parseMisQuote(raw, prevQuote = null, feedTime = null) {
   if (!raw || !raw.c || !raw.ex) return null;
 
   const symbol = String(raw.c).trim();
@@ -68,28 +68,31 @@ export function parseMisQuote(raw, prevQuote = null) {
   const rawZ = toNum(raw.z);
   const rawPz = toNum(raw.pz);
   const rawOz = toNum(raw.oz);
+  const bids = parseBookLevels(raw.b, raw.g);
+  const asks = parseBookLevels(raw.a, raw.f);
 
   let price = null;
   let priceSource = 'none';
   if (rawZ !== null && rawZ > 0) {
     price = round(rawZ, 4);
     priceSource = 'trade';
-  } else if (prevQuote?.price > 0) {
-    price = prevQuote.price;
-    priceSource = 'cached';
   } else if (rawPz !== null && rawPz > 0) {
     price = round(rawPz, 4);
     priceSource = 'trial';
   } else if (rawOz !== null && rawOz > 0) {
     price = round(rawOz, 4);
     priceSource = 'post';
+  } else if (bids[0]?.price > 0 || asks[0]?.price > 0) {
+    price = bids[0]?.price ?? asks[0].price;
+    priceSource = 'book';
+  } else if (prevQuote?.price > 0) {
+    price = prevQuote.price;
+    priceSource = 'cached';
   } else if (prevClose !== null && prevClose > 0) {
     price = round(prevClose, 4);
     priceSource = 'prevClose';
   }
 
-  const bids = parseBookLevels(raw.b, raw.g);
-  const asks = parseBookLevels(raw.a, raw.f);
   const change = price !== null && prevClose !== null ? round(price - prevClose, 4) : 0;
   const changePct = price !== null && prevClose ? round((change / prevClose) * 100, 2) : 0;
 
@@ -112,6 +115,7 @@ export function parseMisQuote(raw, prevQuote = null) {
     postTime: raw.ot || null,
     tradeTime: raw.t || raw['%'] || '',
     tradeDate: raw.d || '',
+    feedTime,
     change,
     changePct,
     bids,
@@ -120,6 +124,26 @@ export function parseMisQuote(raw, prevQuote = null) {
     bestAsk: asks[0]?.price ?? null,
     polledAt: new Date().toISOString()
   };
+}
+
+const MAX_MATCH_QUOTE_AGE_MS = 1_000;
+
+function isRecentTaipeiTime(date, time, nowMs) {
+  if (!/^\d{8}$/.test(date) || !/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(time)) return false;
+  const isoDate = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}`;
+  const ageMs = nowMs - Date.parse(`${isoDate}T${time}+08:00`);
+  return ageMs >= 0 && ageMs <= MAX_MATCH_QUOTE_AGE_MS;
+}
+
+export function isFreshMisQuote(quote, now, afterHours) {
+  if (!quote || !isRecentTaipeiTime(quote.tradeDate, quote.feedTime, now.getTime())) return false;
+  if (afterHours) {
+    return quote.postPrice > 0 && quote.postTime >= '13:30:00' &&
+      isRecentTaipeiTime(quote.tradeDate, quote.postTime, now.getTime());
+  }
+  return quote.price > 0 && (quote.priceSource === 'trade' || quote.priceSource === 'book') &&
+    quote.tradeTime >= '09:00:00' && quote.tradeTime <= '13:30:00' &&
+    isRecentTaipeiTime(quote.tradeDate, quote.tradeTime, now.getTime());
 }
 
 export class TwseMarketFeed {
@@ -201,7 +225,7 @@ export class TwseMarketFeed {
       throw new Error(`查無台股代碼 ${symbol}（已查詢上市 TSE 與上櫃 OTC）`);
     }
 
-    const parsed = parseMisQuote(valid, this.quotes.get(symbol));
+    const parsed = parseMisQuote(valid, this.quotes.get(symbol), json.queryTime?.sysTime);
     this.marketCache.set(symbol, parsed.market);
     this.quotes.set(symbol, parsed);
     return parsed;
@@ -223,18 +247,19 @@ export class TwseMarketFeed {
 
     const json = await this.#fetchExCh(Array.from(exChSet));
     const updatedQuotes = [];
+    const feedTime = json.queryTime?.sysTime;
 
     for (const raw of json.msgArray || []) {
       if (!raw || !raw.c || !raw.ex) continue;
       if (raw.c === 't00' || raw.c === 'o00') {
         const prevIdx = this.indices.get(raw.c);
-        const parsedIdx = parseMisQuote(raw, prevIdx);
+        const parsedIdx = parseMisQuote(raw, prevIdx, feedTime);
         if (parsedIdx) this.indices.set(raw.c, parsedIdx);
         continue;
       }
 
       const prev = this.quotes.get(raw.c);
-      const parsed = parseMisQuote(raw, prev);
+      const parsed = parseMisQuote(raw, prev, feedTime);
       if (!parsed) continue;
       this.marketCache.set(parsed.symbol, parsed.market);
       this.quotes.set(parsed.symbol, parsed);

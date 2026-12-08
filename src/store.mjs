@@ -111,6 +111,7 @@ export class Store {
         qty INTEGER NOT NULL,
         filled_qty INTEGER NOT NULL DEFAULT 0,
         limit_price REAL,
+        stop_price REAL,
         filled_price REAL,
         status TEXT NOT NULL,
         source TEXT NOT NULL DEFAULT 'CLI',
@@ -150,6 +151,11 @@ export class Store {
         value TEXT NOT NULL
       );
     `);
+
+    const orderColumns = this.db.prepare('PRAGMA table_info(orders)').all();
+    if (!orderColumns.some((column) => column.name === 'stop_price')) {
+      this.db.exec('ALTER TABLE orders ADD COLUMN stop_price REAL;');
+    }
   }
 
   #seedDefaults() {

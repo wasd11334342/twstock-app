@@ -1,5 +1,5 @@
 import { BrokerAdapter } from './base.mjs';
-import { getTaiwanMarketSession } from '../market/twse.mjs';
+import { getTaiwanMarketSession, isFreshMisQuote } from '../market/twse.mjs';
 import { nowIso } from '../store.mjs';
 
 function round2(val) {
@@ -53,7 +53,16 @@ export class PaperBroker extends BrokerAdapter {
     return openSells.reduce((sum, o) => sum + (o.qty - o.filled_qty), 0);
   }
 
-  async placeOrder({ symbol, side, orderType = 'MARKET', qty, limitPrice = null, source = 'CLI', note = '' }) {
+  async placeOrder({
+    symbol,
+    side,
+    orderType = 'MARKET',
+    qty,
+    limitPrice = null,
+    stopPrice = null,
+    source = 'CLI',
+    note = ''
+  }) {
     const cleanSymbol = String(symbol || '').trim().toUpperCase();
     const cleanSide = String(side || '').trim().toUpperCase();
     const cleanType = String(orderType || 'MARKET').trim().toUpperCase();
@@ -76,6 +85,21 @@ export class PaperBroker extends BrokerAdapter {
         throw new Error(`限價單必須提供有效的正數價格: ${limitPrice}`);
       }
       parsedLimit = Math.round(parsedLimit * 100) / 100;
+    }
+
+    let parsedStop = null;
+    if (stopPrice !== null && stopPrice !== undefined) {
+      parsedStop = Number(stopPrice);
+      if (cleanSide !== 'SELL' || cleanType !== 'LIMIT') {
+        throw new Error('停損價目前只支援 SELL LIMIT 委託');
+      }
+      if (!Number.isFinite(parsedStop) || parsedStop <= 0) {
+        throw new Error(`停損單必須提供有效的正數價格: ${stopPrice}`);
+      }
+      parsedStop = Math.round(parsedStop * 100) / 100;
+      if (parsedStop >= parsedLimit) {
+        throw new Error(`停損價 ${parsedStop} 必須低於停利限價 ${parsedLimit}`);
+      }
     }
 
     // Resolve symbol and latest quote
@@ -119,13 +143,15 @@ export class PaperBroker extends BrokerAdapter {
       const info = this.store.db
         .prepare(`
           INSERT INTO orders (
-            symbol, market, name, side, order_type, qty, filled_qty, limit_price, filled_price, status, source, note, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, 'OPEN', ?, ?, ?, ?)
+            symbol, market, name, side, order_type, qty, filled_qty, limit_price, stop_price, filled_price, status, source, note, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, 'OPEN', ?, ?, ?, ?)
         `)
-        .run(cleanSymbol, quote.market, quote.name, cleanSide, cleanType, shares, parsedLimit, source, note, ts, ts);
+        .run(cleanSymbol, quote.market, quote.name, cleanSide, cleanType, shares, parsedLimit, parsedStop, source, note, ts, ts);
 
       const created = this.store.getOrder(info.lastInsertRowid);
-      const priceLabel = cleanType === 'LIMIT' ? `@ ${parsedLimit}` : '市價';
+      const priceLabel = cleanType === 'LIMIT'
+        ? `@ ${parsedLimit}${parsedStop === null ? '' : ` / 停損 ${parsedStop}`}`
+        : '市價';
       this.store.addActivity(
         source,
         `ORDER_${cleanSide}`,
@@ -167,8 +193,10 @@ export class PaperBroker extends BrokerAdapter {
 
   async onTick(quotesMap) {
     const cfg = this.store.getConfig();
-    const session = getTaiwanMarketSession();
-    if (!cfg.afterHoursFill && !session.isOpen) {
+    const now = new Date();
+    const session = getTaiwanMarketSession(now);
+    const afterHours = session.phase === 'POST_MARKET' && cfg.afterHoursFill;
+    if (!session.isOpen && !afterHours) {
       return [];
     }
 
@@ -178,9 +206,10 @@ export class PaperBroker extends BrokerAdapter {
     const fills = [];
     for (const order of openOrders) {
       const quote = quotesMap.get(order.symbol);
-      if (!quote || !quote.price || quote.price <= 0) continue;
+      if (!isFreshMisQuote(quote, now, afterHours)) continue;
 
-      const fillPrice = this.#determineFillPrice(order, quote);
+      const matchQuote = afterHours ? { ...quote, price: quote.postPrice, bestBid: null, bestAsk: null } : quote;
+      const fillPrice = this.#determineFillPrice(order, matchQuote);
       if (fillPrice === null) continue;
 
       try {
@@ -214,6 +243,11 @@ export class PaperBroker extends BrokerAdapter {
       if (last !== null && last <= limit) return Math.min(limit, last);
       return null;
     } else {
+      const stop = Number(order.stop_price);
+      if (Number.isFinite(stop) && stop > 0) {
+        if (bid1 !== null && bid1 <= stop) return bid1;
+        if (bid1 === null && last !== null && last <= stop) return last;
+      }
       if (bid1 !== null && bid1 >= limit) return bid1;
       if (last !== null && last >= limit) return Math.max(limit, last);
       return null;

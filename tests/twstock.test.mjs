@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { computeFee, computeTax, PaperBroker } from '../src/broker/paper.mjs';
 import { executeCliCommand } from '../src/cli.mjs';
-import { parseMisQuote, TwseMarketFeed } from '../src/market/twse.mjs';
+import { isFreshMisQuote, parseMisQuote, TwseMarketFeed } from '../src/market/twse.mjs';
 import { createAppServer } from '../src/server.mjs';
 import { Store } from '../src/store.mjs';
 
+const marketTime = new Date('2026-12-08T02:00:00Z');
+
 function createMockFeed(initialQuotes = {}) {
+  const queryTime = { sysTime: '10:00:00' };
   const quoteDb = {
     '2330': {
       ex: 'tse',
@@ -84,7 +87,7 @@ function createMockFeed(initialQuotes = {}) {
       }
       const item = quoteDb[sym];
       if (item && item.ex === ex) {
-        return { ...item };
+        return { d: '20261208', ...item };
       }
       return { c: '', z: '-' };
     });
@@ -93,13 +96,13 @@ function createMockFeed(initialQuotes = {}) {
       ok: true,
       status: 200,
       async json() {
-        return { rtcode: '0000', msgArray, queryTime: { sysTime: '10:00:00' } };
+        return { rtcode: '0000', msgArray, queryTime: { ...queryTime } };
       }
     };
   };
 
   const feed = new TwseMarketFeed({ fetchImpl });
-  return { feed, quoteDb };
+  return { feed, quoteDb, queryTime };
 }
 
 test('parseMisQuote parses TWSE bid/ask and falls back when z is "-"', () => {
@@ -127,10 +130,6 @@ test('parseMisQuote parses TWSE bid/ask and falls back when z is "-"', () => {
       n: '台積電',
       z: '-',
       y: '980.0000',
-      b: '999.0000_',
-      g: '12_',
-      a: '1000.0000_',
-      f: '4_',
       v: '1234'
     },
     first
@@ -139,7 +138,62 @@ test('parseMisQuote parses TWSE bid/ask and falls back when z is "-"', () => {
   assert.equal(second.priceSource, 'cached');
 });
 
-test('PaperBroker handles market buy/sell, limit orders, fees, ETF tax, and accounting invariant', async () => {
+test('parseMisQuote replaces a cached pre-open trial price with the live intraday book', () => {
+  const preOpen = parseMisQuote({
+    ex: 'tse',
+    c: '2355',
+    n: '敬鵬',
+    z: '-',
+    pz: '65.5000',
+    y: '67.0000',
+    d: '20261208',
+    t: '08:40:00',
+    b: '65.4000_',
+    g: '10_',
+    a: '65.5000_',
+    f: '12_'
+  });
+  assert.equal(preOpen.price, 65.5);
+  assert.equal(preOpen.priceSource, 'trial');
+
+  const intraday = parseMisQuote(
+    {
+      ex: 'tse',
+      c: '2355',
+      n: '敬鵬',
+      z: '-',
+      pz: '-',
+      y: '67.0000',
+      o: '67.6000',
+      h: '71.7000',
+      l: '65.2000',
+      d: '20261208',
+      t: '09:21:56',
+      v: '34353',
+      b: '69.1000_',
+      g: '26_',
+      a: '69.2000_',
+      f: '9_'
+    },
+    preOpen
+  );
+
+  assert.equal(intraday.price, 69.1);
+  assert.equal(intraday.priceSource, 'book');
+});
+
+test('matching accepts only quote and feed timestamps within the last second', () => {
+  const now = new Date('2026-12-08T02:00:01.001Z');
+  const quote = { price: 100, priceSource: 'trade', tradeDate: '20261208', tradeTime: '10:00:01', feedTime: '10:00:01' };
+  assert.equal(isFreshMisQuote(quote, now, false), true);
+  assert.equal(isFreshMisQuote({ ...quote, feedTime: '10:00:00' }, now, false), false, 'feed 1.001 s old');
+  assert.equal(isFreshMisQuote({ ...quote, tradeTime: '10:00:00' }, now, false), false, 'trade 1.001 s old');
+  assert.equal(isFreshMisQuote({ ...quote, tradeTime: '10:00:02' }, now, false), false, 'future trade timestamp');
+  assert.equal(isFreshMisQuote(quote, new Date('2026-12-08T02:00:02.000Z'), false), true, 'exactly 1 s old');
+});
+
+test('PaperBroker handles market buy/sell, limit orders, fees, ETF tax, and accounting invariant', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: marketTime });
   const store = new Store(':memory:');
   const { feed, quoteDb } = createMockFeed();
   const broker = new PaperBroker({ store, marketFeed: feed });
@@ -207,7 +261,151 @@ test('PaperBroker handles market buy/sell, limit orders, fees, ETF tax, and acco
   store.close();
 });
 
-test('Server + live CLI commands operate running app (cash, focus, watch, buy/sell, cancel)', async () => {
+test('PaperBroker bracket sell triggers its stop while preserving the take-profit limit', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: marketTime });
+  const store = new Store(':memory:');
+  const { feed, quoteDb } = createMockFeed();
+  const broker = new PaperBroker({ store, marketFeed: feed });
+
+  store.resetAccount(2_000_000, 'TEST');
+  await broker.placeOrder({
+    symbol: '0050',
+    side: 'BUY',
+    orderType: 'MARKET',
+    qty: 1000,
+    source: 'TEST'
+  });
+
+  const bracket = await broker.placeOrder({
+    symbol: '0050',
+    side: 'SELL',
+    orderType: 'LIMIT',
+    qty: 1000,
+    limitPrice: 110,
+    stopPrice: 95,
+    source: 'TEST'
+  });
+  assert.equal(bracket.order.status, 'OPEN');
+  assert.equal(bracket.order.limit_price, 110);
+  assert.equal(bracket.order.stop_price, 95);
+
+  quoteDb['0050'].z = '94.5000';
+  quoteDb['0050'].b = '94.5000_';
+  quoteDb['0050'].a = '94.6000_';
+  await feed.pollSymbols([{ symbol: '0050', market: 'tse' }]);
+  const fills = await broker.onTick(feed.quotes);
+
+  assert.equal(fills.length, 1);
+  assert.equal(fills[0].order.status, 'FILLED');
+  assert.equal(fills[0].trade.price, 94.5);
+  assert.equal(broker.getPortfolioSummary(feed.quotes).positions.length, 0);
+  store.close();
+});
+
+test('PaperBroker leaves a marketable limit open until the feed timestamp is fresh', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: marketTime });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { feed, queryTime } = createMockFeed();
+  const broker = new PaperBroker({ store, marketFeed: feed });
+
+  queryTime.sysTime = '09:58:00';
+  const { order } = await broker.placeOrder({ symbol: '0050', side: 'BUY', orderType: 'LIMIT', qty: 100, limitPrice: 100 });
+  assert.equal(order.status, 'OPEN');
+  assert.equal(store.listTrades().length, 0);
+
+  queryTime.sysTime = '10:00:00';
+  await feed.pollSymbols([{ symbol: '0050', market: 'tse' }]);
+  const fills = await broker.onTick(feed.quotes);
+  assert.equal(fills[0].trade.price, 100);
+});
+
+test('PaperBroker ignores stale, previous-day, and trial quotes for an open stop', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: marketTime });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { feed, quoteDb, queryTime } = createMockFeed();
+  const broker = new PaperBroker({ store, marketFeed: feed });
+  await broker.placeOrder({ symbol: '0050', side: 'BUY', qty: 100 });
+  const { order } = await broker.placeOrder({ symbol: '0050', side: 'SELL', orderType: 'LIMIT', qty: 100, limitPrice: 110, stopPrice: 95 });
+  const underlying = quoteDb['0050'];
+  const request = [{ symbol: '0050', market: 'tse' }];
+
+  for (const override of [
+    { t: '09:58:00' },
+    { t: '10:00:45' },
+    { d: '20261207' },
+    { t: '' },
+    { z: '-', pz: '94.50' }
+  ]) {
+    quoteDb['0050'] = { ...underlying, z: '94.50', b: '94.50_', a: '94.60_', ...override };
+    await feed.pollSymbols(request);
+    assert.deepEqual(await broker.onTick(feed.quotes), [], JSON.stringify(override));
+    assert.equal(store.getOrder(order.id).status, 'OPEN');
+  }
+
+  quoteDb['0050'] = { ...underlying, z: '94.50', b: '94.50_', a: '94.60_' };
+  await feed.pollSymbols(request);
+  t.mock.timers.tick(16_000);
+  assert.equal((await broker.onTick(feed.quotes)).length, 0);
+
+  quoteDb['0050'].t = queryTime.sysTime = '10:00:16';
+  await feed.pollSymbols(request);
+  const fills = await broker.onTick(feed.quotes);
+  assert.equal(fills[0].trade.price, 94.5);
+  assert.equal(store.listTrades().length, 2);
+});
+
+test('PaperBroker uses a fresh post-market print only when after-hours matching is enabled', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: marketTime });
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { feed, quoteDb, queryTime } = createMockFeed();
+  const broker = new PaperBroker({ store, marketFeed: feed });
+  const { order } = await broker.placeOrder({ symbol: '0050', side: 'BUY', orderType: 'LIMIT', qty: 100, limitPrice: 90 });
+
+  t.mock.timers.setTime(Date.parse('2026-12-08T06:30:00Z'));
+  queryTime.sysTime = '14:30:00';
+  quoteDb['0050'].z = '85.00';
+  quoteDb['0050'].t = '13:30:00';
+  quoteDb['0050'].a = '85.00_';
+  await feed.pollSymbols([{ symbol: '0050', market: 'tse' }]);
+  assert.equal((await broker.onTick(feed.quotes)).length, 0);
+
+  quoteDb['0050'].oz = '89.00';
+  quoteDb['0050'].ot = '14:30:00';
+  await feed.pollSymbols([{ symbol: '0050', market: 'tse' }]);
+  store.setAppState('after_hours_fill', 'false');
+  assert.equal((await broker.onTick(feed.quotes)).length, 0);
+
+  store.setAppState('after_hours_fill', 'true');
+  const fills = await broker.onTick(feed.quotes);
+  assert.equal(fills[0].order.id, order.id);
+  assert.equal(fills[0].trade.price, 89);
+});
+
+test('Server does not match against a cached symbol missing from its latest poll', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: marketTime });
+  const { feed, quoteDb } = createMockFeed();
+  const app = createAppServer({ dbPath: ':memory:', port: 0, pidPath: null, marketFeed: feed, enablePolling: false });
+  await app.start();
+  t.after(() => app.stop());
+  const { order } = await app.broker.placeOrder({ symbol: '0050', side: 'BUY', orderType: 'LIMIT', qty: 100, limitPrice: 90 });
+
+  const marketable = { ...quoteDb['0050'], z: '89.00', a: '89.00_' };
+  quoteDb['0050'] = marketable;
+  await feed.pollSymbols([{ symbol: '0050', market: 'tse' }]);
+  delete quoteDb['0050'];
+  await app.runPollTick();
+  assert.equal(app.store.getOrder(order.id).status, 'OPEN');
+
+  quoteDb['0050'] = marketable;
+  await app.runPollTick();
+  assert.equal(app.store.getOrder(order.id).filled_price, 89);
+});
+
+test('Server + live CLI commands operate running app (cash, focus, watch, buy/sell, cancel)', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: marketTime });
   const { feed } = createMockFeed();
   const app = createAppServer({
     dbPath: ':memory:',

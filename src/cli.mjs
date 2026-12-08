@@ -144,7 +144,8 @@ ${C.bold}在應用程式開啟時即時操作指令:${C.reset}
 
 ${C.bold}模擬下單與紀錄:${C.reset}
   twstock buy <代號> <數量> [--lot] [--price <限價>]    買進（預設單位為股，加 --lot 為張）
-  twstock sell <代號> <數量> [--lot] [--price <限價>]   賣出（預設單位為股，加 --lot 為張）
+  twstock sell <代號> <數量> [--lot] [--price <限價>] [--stop <停損價>]
+                                                    賣出；同時給限價與停損價即為停利/停損括號單
   twstock cancel <委託單號>                            撤銷未成交限價單
   twstock orders [--status OPEN|FILLED]               查看委託單紀錄
   twstock trades [--limit 20]                         查看買進/賣出成交紀錄
@@ -415,6 +416,10 @@ export async function executeCliCommand(argv, { baseUrl = DEFAULT_URL, jsonMode 
     const hasPrice = flags.price !== undefined || flags.p !== undefined;
     const limitPrice = hasPrice ? Number(flags.price ?? flags.p) : null;
     const orderType = hasPrice ? 'LIMIT' : 'MARKET';
+    const stopPrice = flags.stop !== undefined ? Number(flags.stop) : null;
+    if (stopPrice !== null && (cmd !== 'sell' || !hasPrice)) {
+      throw new Error('--stop 必須與 sell --price 一起使用');
+    }
 
     const res = await apiRequest(url, '/api/orders', {
       method: 'POST',
@@ -424,6 +429,7 @@ export async function executeCliCommand(argv, { baseUrl = DEFAULT_URL, jsonMode 
         orderType,
         qty,
         limitPrice,
+        stopPrice,
         source: 'CLI'
       }
     });
@@ -441,7 +447,7 @@ export async function executeCliCommand(argv, { baseUrl = DEFAULT_URL, jsonMode 
     } else {
       const o = res.order;
       console.log(
-        `已送出委託 #${o.id}: ${o.symbol} ${o.side} ${o.qty} 股 @ 限價 ${fmtPrice(o.limit_price)} (${o.status})`
+        `已送出委託 #${o.id}: ${o.symbol} ${o.side} ${o.qty} 股 @ 限價 ${fmtPrice(o.limit_price)}${o.stop_price ? ` / 停損 ${fmtPrice(o.stop_price)}` : ''} (${o.status})`
       );
     }
     return 0;

@@ -140,9 +140,9 @@ export function createAppServer({
         symbolMap.set(focused, { symbol: focused, market: feed.marketCache.get(focused) || null });
       }
 
-      if (symbolMap.size > 0) {
-        await feed.pollSymbols(Array.from(symbolMap.values()));
-      }
+      const { quotes } = symbolMap.size > 0
+        ? await feed.pollSymbols(Array.from(symbolMap.values()))
+        : { quotes: [] };
 
       // Sync newly resolved stock names into watchlist
       for (const w of store.listWatchlist()) {
@@ -152,7 +152,7 @@ export function createAppServer({
         }
       }
 
-      const fills = await broker.onTick(feed.quotes);
+      const fills = await broker.onTick(new Map(quotes.map((quote) => [quote.symbol, quote])));
       tickCount += 1;
       broadcastState('state');
       if (fills.length > 0) {
@@ -354,6 +354,7 @@ export function createAppServer({
         orderType: body.orderType || 'MARKET',
         qty: body.qty,
         limitPrice: body.limitPrice ?? null,
+        stopPrice: body.stopPrice ?? null,
         source: body.source || 'CLI',
         note: body.note || ''
       });
